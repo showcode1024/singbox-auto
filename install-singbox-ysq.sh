@@ -29,7 +29,7 @@ set -euo pipefail
 #   - 统一由 singbox-plus wrap 托管日志输出与不可变分片轮转（4 MiB × 保留 2 个历史分片），无需定时裁剪
 # ============================================================
 
-YSQ_VERSION="2026.12.25"
+YSQ_VERSION="2026.12.25.1"
 INSTALLER_NAME="install-singbox-ysq.sh"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/showcode1024/singbox-auto/main/install-singbox-ysq.sh"
 
@@ -5033,6 +5033,64 @@ is_shell_binary() {
   [ "$f" -ef /bin/bash ] || [ "$f" -ef /usr/bin/bash ] || [ "$f" -ef /bin/sh ] || [ "$f" -ef /usr/bin/sh ]
 }
 
+# 从 raw.githubusercontent.com 地址推导 GitHub Contents API 直连地址（绕过 Fastly CDN 偶发 503）
+github_raw_to_api_url() {
+  local url="$1" rest owner repo ref path
+  case "$url" in
+    https://raw.githubusercontent.com/*) rest="${url#https://raw.githubusercontent.com/}" ;;
+    *) return 1 ;;
+  esac
+  rest="${rest%%[\?#]*}"
+  owner="${rest%%/*}"; [ "$owner" != "$rest" ] && [ -n "$owner" ] || return 1
+  rest="${rest#*/}"
+  repo="${rest%%/*}";  [ "$repo" != "$rest" ]  && [ -n "$repo" ]  || return 1
+  rest="${rest#*/}"
+  if [[ "$rest" == refs/heads/* ]]; then
+    rest="${rest#refs/heads/}"
+  elif [[ "$rest" == refs/tags/* ]]; then
+    rest="${rest#refs/tags/}"
+  fi
+  ref="${rest%%/*}";   [ "$ref" != "$rest" ]   && [ -n "$ref" ]   || return 1
+  path="${rest#*/}";   [ -n "$path" ] || return 1
+  printf 'https://api.github.com/repos/%s/%s/contents/%s?ref=%s\n' "$owner" "$repo" "$path" "$ref"
+}
+
+download_script_file() {
+  local url="$1" dest="$2" quiet="${3:-0}" api_url=""
+  rm -f "$dest"
+  if [ "$quiet" = "1" ]; then
+    if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 60 -o "$dest" "$url" 2>/dev/null; then
+      return 0
+    fi
+  else
+    if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 60 -o "$dest" "$url"; then
+      return 0
+    fi
+  fi
+
+  rm -f "$dest"
+  if api_url="$(github_raw_to_api_url "$url")"; then
+    if [ "$quiet" = "1" ]; then
+      if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 60 \
+          -H "Accept: application/vnd.github.raw+json" \
+          -H "User-Agent: ysq-singbox-panel" \
+          -o "$dest" "$api_url" 2>/dev/null; then
+        return 0
+      fi
+    else
+      warn "主地址下载失败，正在自动回退到 GitHub API（绕过 Fastly CDN）：${api_url}"
+      if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 60 \
+          -H "Accept: application/vnd.github.raw+json" \
+          -H "User-Agent: ysq-singbox-panel" \
+          -o "$dest" "$api_url"; then
+        return 0
+      fi
+    fi
+    rm -f "$dest"
+  fi
+  return 1
+}
+
 # 把脚本自身保存到 INSTALLER_FILE，成功（得到一个可用的脚本文件）返回 0。
 # 来源按优先级：
 #   1) 本地脚本文件（bash script.sh）
@@ -5059,7 +5117,7 @@ save_self() {
   # 管道 / 进程替换运行时没有本地文件：从发布地址（默认 GitHub，可用环境变量 YSQ_SCRIPT_URL 覆盖）下载一份
   wd="$(new_work_dir)"
   tmp="${wd}/${INSTALLER_NAME}"
-  if curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp" "${YSQ_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}" 2>/dev/null && is_ysq_script "$tmp"; then
+  if download_script_file "${YSQ_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}" "$tmp" 1 && is_ysq_script "$tmp"; then
     install -m 755 "$tmp" "$INSTALLER_FILE"
     rm -rf "$wd"
     return 0
@@ -5190,7 +5248,7 @@ update_panel_wizard() {
   info "当前面板版本：${YSQ_VERSION}"
   info "下载地址：${url}"
 
-  if ! curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp" "$url"; then
+  if ! download_script_file "$url" "$tmp" 0; then
     rm -rf "$wd"
     die "下载失败，现有面板未改动。请检查网络或 GitHub 访问。"
   fi
