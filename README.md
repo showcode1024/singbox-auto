@@ -3,7 +3,7 @@
 ## 📦 快速安装
 
 ### 1. 默认极速安装（推荐）
-指定端口并使用预设默认参数（默认 `41454` 端口；如需同时开启 SS-2022 可附带 `ss2022=端口`）：
+指定端口并使用预设默认参数（默认 `41454` 端口；如需同时开启 SS-2022 / Snell v6 可附带 `ss2022=端口`、`snell=端口`）：
 ```bash
 curl -Ls -o install-singbox-ysq.sh https://raw.githubusercontent.com/showcode1024/singbox-auto/main/install-singbox-ysq.sh && bash install-singbox-ysq.sh vless=41454 tuic=41454 -y
 ```
@@ -20,8 +20,9 @@ curl -Ls -o install-singbox-ysq.sh https://raw.githubusercontent.com/showcode102
 | :--- | :--- | :--- |
 | `vless` | `vless=41454` | 指定 VLESS Reality 节点端口（`10000-65535`，`0` 或不填表示不创建）。低于 `10000` 会直接报错退出。 |
 | `tuic` | `tuic=41454` | 指定 TUIC v5 节点端口（`10000-65535`，`0` 或不填表示不创建）。低于 `10000` 会直接报错退出。 |
-| `ss2022` | `ss2022=41455` | 指定 Shadowsocks 2022（`2022-blake3-aes-128-gcm`，TCP+UDP，不可与 VLESS/TUIC 复用端口）节点端口（`10000-65535`，`0` 或不填表示不创建）。 |
-| `-y` / `--yes` | `-y` | **静默模式**：使用预设默认 UUID、Reality 密钥、SS-2022 密钥与 SNI，跳过交互提问。不加 `-y` 时会询问是否全新生成随机密钥。 |
+| `ss2022` | `ss2022=41455` | 指定 Shadowsocks 2022（`2022-blake3-aes-128-gcm`，TCP+UDP，不可与 VLESS/TUIC/Snell 复用端口）节点端口（`10000-65535`，`0` 或不填表示不创建）。 |
+| `snell` | `snell=41456` | 指定 Snell v6（TCP，固定 `mode: default`，可与 TUIC UDP 复用端口，不可与 VLESS/SS-2022 复用）节点端口（`10000-65535`，`0` 或不填表示不创建）。 |
+| `-y` / `--yes` | `-y` | **静默模式**：使用预设默认 UUID、Reality 密钥、SS-2022 密钥、Snell v6 PSK 与 SNI，跳过交互提问。不加 `-y` 时会询问是否全新生成随机密钥。 |
 
 > 已存在有效的 `/etc/sing-box/ysq-state.db` 时，重新运行安装脚本会自动沿用其中的密钥、节点、落地池与分流配置，不会覆盖。
 
@@ -31,7 +32,7 @@ curl -Ls -o install-singbox-ysq.sh https://raw.githubusercontent.com/showcode102
 
 基于自编译 `sing-box`（内置 `with_quic` / `with_utls` / `with_clash_api` / `with_v2ray_api`）与单文件 Go 辅助工具 `singbox-plus` 的轻量部署与管理脚本，支持单机独立运行，也支持按需接入 [center-panel.py](center-panel.py) 网页中控。
 
-- **入站协议**：VLESS Reality (TCP) + TUIC v5 (UDP)（支持同端口 TCP/UDP 复用、多用户独立 UUID / TUIC 密码）+ **Shadowsocks 2022**（`2022-blake3-aes-128-gcm`，TCP+UDP，单用户 `myself`，独立于网页中控，支持直出 / 落地中转 / 主备切换，并可在「修改节点」中按节点开启路由层**禁 CN 源 IP**）。
+- **入站协议**：VLESS Reality (TCP) + TUIC v5 (UDP)（支持同端口 TCP/UDP 复用、多用户独立 UUID / TUIC 密码）+ **Shadowsocks 2022**（`2022-blake3-aes-128-gcm`，TCP+UDP，单用户 `myself`，独立于网页中控，支持直出 / 落地中转 / 主备切换，并可在「修改节点」中按节点开启路由层**禁 CN 源 IP**）+ **Snell v6**（TCP，固定 `mode: default`，可与 TUIC UDP 复用端口，单用户 `myself`，每节点独立 PSK，独立于网页中控，支持直出 / 落地中转 / 主备切换）。
 - **独立落地节点池**：支持 **VLESS Reality**、**TUIC v5**、**SOCKS5**（免密 / 账密认证）、**Shadowsocks**（AEAD / SS-2022），支持手动配置或直接粘贴分享链接（`vless://`、`tuic://`、`socks5://`、`socks://`、`ss://`）由 `singbox-plus parse-landing` 自动识别解析。
 - **主备落地自动切换**：中转节点可配置主落地 + 备用落地，通过独立守护服务 `ysq-failover`（`singbox-plus failover`）持续探测，主落地故障自动切备，恢复后自动回切。
 - **分流与流量统计**：支持域名直连 / 屏蔽及 sing-box Rule Set（JSON / SRS）；由 `singbox-plus stats` 直连本机 V2Ray API 实时按用户、按节点查看流量，无需额外安装 `grpcurl`。
@@ -64,8 +65,9 @@ ysq
 1     🇯🇵日本-vless                  TCP      20001  VLESS 直出              -                     -
 2     🇯🇵日本-tuic5                  UDP      20002  TUIC v5 直出            -                     -
 3     🇯🇵日本-ss2022                 TCP+UDP  20003  SS-2022 直出 [禁CN]     -                     -
-4     🇯🇵日本-vless转socks5-🇺🇸美国   TCP      20004  VLESS -> SOCKS5 中转    🇺🇸美国：1.2.3.4       🇸🇬新加坡：5.6.7.8
-5     🇯🇵日本-vless转ss-🇸🇬新加坡     TCP      20005  VLESS -> SS 中转        🇸🇬新加坡：5.6.7.8     -
+4     🇯🇵日本-snell6                 TCP      20004  Snell v6 直出           -                     -
+5     🇯🇵日本-vless转socks5-🇺🇸美国   TCP      20005  VLESS -> SOCKS5 中转    🇺🇸美国：1.2.3.4       🇸🇬新加坡：5.6.7.8
+6     🇯🇵日本-vless转ss-🇸🇬新加坡     TCP      20006  VLESS -> SS 中转        🇸🇬新加坡：5.6.7.8     -
 
 1)  查看节点直链
 2)  查看 Clash YAML

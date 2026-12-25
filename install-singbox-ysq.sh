@@ -9,9 +9,10 @@ set -euo pipefail
 #   - VLESS Reality 直出 / 中转
 #   - TUIC v5 直出 / 中转
 #   - Shadowsocks 2022 (2022-blake3-aes-128-gcm) 直出 / 中转（单用户 myself，独立于中控，可选禁 CN 源 IP）
-#   - TCP / UDP 端口支持复用（同端口可分别运行 VLESS 和 TUIC；SS-2022 同时监听 TCP+UDP，不可与同端口复用）
+#   - Snell v6 (mode=default) 直出 / 中转（单用户 myself，每节点独立 PSK，独立于中控）
+#   - TCP / UDP 端口支持复用（同端口可分别运行 VLESS / Snell v6（TCP）与 TUIC（UDP）；SS-2022 同时监听 TCP+UDP，不可与同端口复用）
 #   - 独立落地节点池（支持 VLESS Reality / TUIC v5 / SOCKS5 / Shadowsocks，查看 / 添加 / 修改 / 删除，显示为“国家：ip”）
-#   - 命令行安装参数（vless=端口 tuic=端口 ss2022=端口 -y）：无参数只装 sing-box 不建节点；-y 静默使用预设密钥
+#   - 命令行安装参数（vless=端口 tuic=端口 ss2022=端口 snell=端口 -y）：无参数只装 sing-box 不建节点；-y 静默使用预设密钥
 #   - 卸载可选「彻底删除」或「保留节点数据」；安装时发现有效的 ysq-state.db 会直接沿用，不覆盖
 #   - 面板内一键「更新面板」（从 GitHub 下载新脚本，保留全部数据）
 #   - 面板随时添加 / 删除 / 修改节点端口及落地出口
@@ -28,7 +29,7 @@ set -euo pipefail
 #   - 统一由 singbox-plus wrap 托管日志输出与不可变分片轮转（4 MiB × 保留 2 个历史分片），无需定时裁剪
 # ============================================================
 
-YSQ_VERSION="2026.12.11"
+YSQ_VERSION="2026.12.25"
 INSTALLER_NAME="install-singbox-ysq.sh"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/showcode1024/singbox-auto/main/install-singbox-ysq.sh"
 
@@ -48,6 +49,9 @@ TUIC_DIRECT_PORT=20002
 SS2022_DIRECT_PORT=20003
 SS2022_METHOD="2022-blake3-aes-128-gcm"
 SS2022_GEOIP_CN_URL="https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
+SNELL_DIRECT_PORT=20004
+SNELL_VERSION=6
+SNELL_MODE="default"
 # V2Ray API 仅绑定本机回环地址，不向公网开放 gRPC。
 V2RAY_API_PORT=41453
 # 主备落地切换只通过本机鉴权 API 控制，不对公网开放。
@@ -76,6 +80,7 @@ DEFAULT_PUBLIC_KEY="pyrWuKuPUx-bt6NOFvugQEszO8XR2qYeKZhVw_dysCM"
 DEFAULT_SHORT_ID="884158a048b01725"
 DEFAULT_TUIC_PASS="884158a048b01725"
 DEFAULT_SS2022_PASS="iE4r2V8mKp1sQ9xLw7tZnA=="
+DEFAULT_SNELL_PSK="fe9b60649f5a77ef455895c205f5858d"
 
 DEFAULT_SNI="www.python.org"
 REALITY_SNI="$DEFAULT_SNI"
@@ -195,20 +200,22 @@ new_work_dir() {
 CLI_VLESS=""
 CLI_TUIC=""
 CLI_SS2022=""
+CLI_SNELL=""
 CLI_YES=""
 ACTION=""
 
 usage() {
   cat <<EOF
 用法：
-  bash ${INSTALLER_NAME}                                             # 只安装 sing-box，不创建任何节点（会询问是否全新生成 UUID / 密钥）
-  bash ${INSTALLER_NAME} vless=41454 tuic=41454 ss2022=41455         # 安装并创建节点（端口 ${MIN_NODE_PORT}-65535，0 表示不创建），仍会询问密钥
-  bash ${INSTALLER_NAME} vless=41454 tuic=41454 ss2022=41455 -y      # 静默：使用预设 UUID / Reality 密钥 / SS-2022 密钥 / SNI，不提任何问题
+  bash ${INSTALLER_NAME}                                                       # 只安装 sing-box，不创建任何节点（会询问是否全新生成 UUID / 密钥）
+  bash ${INSTALLER_NAME} vless=41454 tuic=41454 ss2022=41455 snell=41456       # 安装并创建节点（端口 ${MIN_NODE_PORT}-65535，0 表示不创建），仍会询问密钥
+  bash ${INSTALLER_NAME} vless=41454 tuic=41454 ss2022=41455 snell=41456 -y    # 静默：使用预设 UUID / Reality 密钥 / SS-2022 密钥 / Snell PSK / SNI，不提任何问题
 
 说明：
   - 已存在有效的 ${STATE_FILE} 时直接沿用其中的 UUID / 密钥 / 节点，不会覆盖。
   - 节点端口必须 >= ${MIN_NODE_PORT}，低于该值会直接报错退出。
   - SS-2022（${SS2022_METHOD}）同时监听 TCP+UDP，仅面向本地 myself 单用户，不与中控面板同步。
+  - Snell v${SNELL_VERSION}（mode=${SNELL_MODE}）监听 TCP（可与 TUIC UDP 复用同端口），仅面向本地 myself 单用户，每节点独立 PSK，不与中控面板同步。
 EOF
 }
 
@@ -228,6 +235,7 @@ while [ "$#" -gt 0 ]; do
     vless=*) CLI_VLESS="${arg#*=}" ;;
     tuic=*) CLI_TUIC="${arg#*=}" ;;
     ss2022=*) CLI_SS2022="${arg#*=}" ;;
+    snell=*) CLI_SNELL="${arg#*=}" ;;
     -y|--yes) CLI_YES="1" ;;
     panel|upgrade|agent-inventory|agent-detach) set_action "$arg" ;;
     agent-apply)
@@ -239,7 +247,7 @@ while [ "$#" -gt 0 ]; do
     -h|--help|help) usage; exit 0 ;;
     *) err "未知参数：${arg}"; usage >&2; exit 1 ;;
   esac
-  if [ "$arg" = "vless=" ] || [ "$arg" = "tuic=" ] || [ "$arg" = "ss2022=" ]; then
+  if [ "$arg" = "vless=" ] || [ "$arg" = "tuic=" ] || [ "$arg" = "ss2022=" ] || [ "$arg" = "snell=" ]; then
     err "参数 ${arg} 的值不能为空。"
     exit 1
   fi
@@ -248,8 +256,8 @@ done
 
 ACTION="${ACTION:-install}"
 
-if [ "$ACTION" != "install" ] && { [ -n "$CLI_VLESS" ] || [ -n "$CLI_TUIC" ] || [ -n "$CLI_SS2022" ] || [ -n "$CLI_YES" ]; }; then
-  err "vless= / tuic= / ss2022= / -y 只能用于安装模式。"
+if [ "$ACTION" != "install" ] && { [ -n "$CLI_VLESS" ] || [ -n "$CLI_TUIC" ] || [ -n "$CLI_SS2022" ] || [ -n "$CLI_SNELL" ] || [ -n "$CLI_YES" ]; }; then
+  err "vless= / tuic= / ss2022= / snell= / -y 只能用于安装模式。"
   usage >&2
   exit 1
 fi
@@ -1087,7 +1095,7 @@ print_status_bar() {
 print_listen_summary() {
   local tcp_bound="" udp_bound="" p
   local tcp_missing="" udp_missing="" issues=""
-  local active_users=0 node_count=0 ss2022_count=0
+  local active_users=0 node_count=0 standalone_count=0
 
   if ! command -v ss >/dev/null 2>&1; then
     echo -e "监听端口: ${C_RED}○ 无法检测（缺少 ss）${C_RESET}"
@@ -1100,12 +1108,12 @@ print_listen_summary() {
   if [ -f "$STATE_FILE" ]; then
     active_users="$(jq -r '[.users[]? | select(.enabled != false)] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
     node_count="$(jq -r '(.nodes // []) | length' "$STATE_FILE" 2>/dev/null || echo 0)"
-    ss2022_count="$(jq -r '[.nodes[]? | select(.type | startswith("ss2022"))] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
+    standalone_count="$(jq -r '[.nodes[]? | select((.type | startswith("ss2022")) or (.type | startswith("snell")))] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
     [[ "$active_users" =~ ^[0-9]+$ ]] || active_users=0
     [[ "$node_count" =~ ^[0-9]+$ ]] || node_count=0
-    [[ "$ss2022_count" =~ ^[0-9]+$ ]] || ss2022_count=0
+    [[ "$standalone_count" =~ ^[0-9]+$ ]] || standalone_count=0
 
-    if [ "$active_users" -gt 0 ] || [ "$ss2022_count" -gt 0 ]; then
+    if [ "$active_users" -gt 0 ] || [ "$standalone_count" -gt 0 ]; then
       while IFS= read -r p; do
         [ -n "$p" ] || continue
         if ! printf '%s\n' "$tcp_bound" | grep -Fxq "$p"; then
@@ -1113,7 +1121,7 @@ print_listen_summary() {
         fi
       done < <(jq -r --argjson au "$active_users" '
         .nodes[]?
-        | select((.type | startswith("ss2022")) or ($au > 0))
+        | select((.type | startswith("ss2022")) or (.type | startswith("snell")) or ($au > 0))
         | select((.protocol // (if .type | startswith("tuic") then "udp" elif .type | startswith("ss2022") then "tcp+udp" else "tcp" end)) as $pr | $pr == "tcp" or $pr == "tcp+udp")
         | .port' "$STATE_FILE" | sort -nu)
 
@@ -1124,7 +1132,7 @@ print_listen_summary() {
         fi
       done < <(jq -r --argjson au "$active_users" '
         .nodes[]?
-        | select((.type | startswith("ss2022")) or ($au > 0))
+        | select((.type | startswith("ss2022")) or (.type | startswith("snell")) or ($au > 0))
         | select((.protocol // (if .type | startswith("tuic") then "udp" elif .type | startswith("ss2022") then "tcp+udp" else "tcp" end)) as $pr | $pr == "udp" or $pr == "tcp+udp")
         | .port' "$STATE_FILE" | sort -nu)
     fi
@@ -1137,10 +1145,10 @@ print_listen_summary() {
   fi
 
   if [ -z "$issues" ]; then
-    if [ "$active_users" -eq 0 ] && [ "$node_count" -gt 0 ] && [ "$ss2022_count" -eq 0 ]; then
+    if [ "$active_users" -eq 0 ] && [ "$node_count" -gt 0 ] && [ "$standalone_count" -eq 0 ]; then
       echo -e "监听端口: ${C_GREEN}● 正常${C_RESET}（当前无启用用户，入站监听已暂停）"
-    elif [ "$active_users" -eq 0 ] && [ "$node_count" -gt "$ss2022_count" ] && [ "$ss2022_count" -gt 0 ]; then
-      echo -e "监听端口: ${C_GREEN}● 正常${C_RESET}（当前无启用多用户，仅 SS-2022 入站监听中）"
+    elif [ "$active_users" -eq 0 ] && [ "$node_count" -gt "$standalone_count" ] && [ "$standalone_count" -gt 0 ]; then
+      echo -e "监听端口: ${C_GREEN}● 正常${C_RESET}（当前无启用多用户，仅本地单用户入站监听中）"
     else
       echo -e "监听端口: ${C_GREEN}● 正常${C_RESET}"
     fi
@@ -1214,6 +1222,9 @@ def node_labels($type; $out; $landing_type):
   elif ($type | startswith("ss2022")) then
     if $out == "landing" then {suffix:("ss2022转"+$target), display:("SS-2022 -> "+$target_display+" 中转")}
     else {suffix:"ss2022", display:"SS-2022 直出"} end
+  elif ($type | startswith("snell")) then
+    if $out == "landing" then {suffix:("snell6转"+$target), display:("Snell v6 -> "+$target_display+" 中转")}
+    else {suffix:"snell6", display:"Snell v6 直出"} end
   else
     {suffix:(if $out == "landing" then "relay" else "node" end), display:$type}
   end;
@@ -2112,7 +2123,7 @@ apply_state() {
 
 # 规范化 state，并把旧版本“节点内冗余拷贝的落地信息”迁移到落地池
 ensure_state_defaults() {
-  local tmp secret ss2022_pass
+  local tmp secret ss2022_pass snell_psk
 
   state_write_guard || return $?
   [ -f "$STATE_FILE" ] || { err "未找到状态文件：$STATE_FILE"; return 1; }
@@ -2126,9 +2137,17 @@ ensure_state_defaults() {
       ss2022_pass="$(openssl rand -base64 16)"
     fi
   fi
+  snell_psk="$(jq -r '.snell_psk // empty' "$STATE_FILE")"
+  if [ -z "$snell_psk" ]; then
+    if [ "${CLI_YES:-}" = "1" ]; then
+      snell_psk="$DEFAULT_SNELL_PSK"
+    else
+      snell_psk="$(openssl rand -hex 16)"
+    fi
+  fi
 
   tmp="$(mktemp "${STATE_FILE}.tmp.${WORK_TAG}.XXXXXX")" || return 1
-  if ! jq --arg secret "$secret" --arg ss2022_pass "$ss2022_pass" '
+  if ! jq --arg secret "$secret" --arg ss2022_pass "$ss2022_pass" --arg snell_psk "$snell_psk" '
     def lid($n; $ls):
       ( first($ls[] | select(.id == ($n.landing_id // ""))) | .id ) //
       ( first($ls[] | select(.server == ($n.landing_server // "")
@@ -2141,6 +2160,7 @@ ensure_state_defaults() {
     (if has("routing_rule_sets") then . else .routing_rule_sets = [] end) |
     .failover_secret = $secret |
     (if ((.ss2022_pass // "") | length) > 0 then . else .ss2022_pass = $ss2022_pass end) |
+    (if ((.snell_psk // "") | length) > 0 then . else .snell_psk = $snell_psk end) |
     (if has("ip_version") then . else .ip_version = "ipv4" end) |
     (if has("landings") then . else .landings = [] end) |
     (if has("nodes") then . else .nodes = [] end) |
@@ -2159,9 +2179,11 @@ ensure_state_defaults() {
       else .id = ("landing_" + ((.server | tostring) | gsub("[^a-zA-Z0-9]"; "_")) + "_" + ((.port // 0) | tostring))
       end
     ) |
+    (.snell_psk) as $fallback_snell_psk |
     .nodes |= map(
       (if has("protocol") then . else .protocol = (if .type | startswith("tuic") then "udp" elif .type | startswith("ss2022") then "tcp+udp" else "tcp" end) end) |
-      (if has("outbound_type") then . else .outbound_type = (if .type | endswith("-relay") then "landing" else "direct" end) end)
+      (if has("outbound_type") then . else .outbound_type = (if .type | endswith("-relay") then "landing" else "direct" end) end) |
+      (if (.type | startswith("snell")) and (((.psk // "") | length) == 0) then .psk = $fallback_snell_psk else . end)
     ) |
     # 旧版本：落地信息被拷贝进每个节点 -> 补进落地池
     reduce (.nodes[] | select(.outbound_type == "landing" and has("landing_server"))) as $n (.;
@@ -2290,22 +2312,23 @@ EOF
 }
 
 create_state_file() {
-  local uuid private_key public_key short_id tuic_pass ss2022_pass server_ip
+  local uuid private_key public_key short_id tuic_pass ss2022_pass snell_psk server_ip
   local country_code flag loc ip_version key_choice ipv_choice keypair tmp
   local default_sni reality_sni tuic_sni
 
   step "基础参数设置"
 
   if [ "$CLI_YES" = "1" ]; then
-    info "已指定 -y：静默使用预设的 UUID / Reality 密钥 / SS-2022 密钥 / SNI。"
+    info "已指定 -y：静默使用预设的 UUID / Reality 密钥 / SS-2022 密钥 / Snell v6 PSK / SNI。"
     uuid="$DEFAULT_UUID"
     private_key="$DEFAULT_PRIVATE_KEY"
     public_key="$DEFAULT_PUBLIC_KEY"
     short_id="$DEFAULT_SHORT_ID"
     tuic_pass="$DEFAULT_TUIC_PASS"
     ss2022_pass="$DEFAULT_SS2022_PASS"
+    snell_psk="$DEFAULT_SNELL_PSK"
   else
-    echo "请选择是否生成新的 UUID / REALITY 密钥 / ShortID / SS-2022 密钥："
+    echo "请选择是否生成新的 UUID / REALITY 密钥 / ShortID / SS-2022 密钥 / Snell v6 PSK："
     echo "1) 生成新的"
     echo "2) 不生成，使用脚本内默认参数"
     read_line "请输入 1 或 2 [默认 1]: " key_choice
@@ -2324,7 +2347,8 @@ create_state_file() {
         short_id="$(openssl rand -hex 8)"
         tuic_pass="$short_id"
         ss2022_pass="$(openssl rand -base64 16)"
-        [ -n "$uuid" ] && [ -n "$private_key" ] && [ -n "$public_key" ] && [ -n "$ss2022_pass" ] || die "生成密钥失败。"
+        snell_psk="$(openssl rand -hex 16)"
+        [ -n "$uuid" ] && [ -n "$private_key" ] && [ -n "$public_key" ] && [ -n "$ss2022_pass" ] && [ -n "$snell_psk" ] || die "生成密钥失败。"
         ;;
       2)
         warn "将使用脚本内预设参数（密钥公开，仅建议测试使用）。"
@@ -2334,6 +2358,7 @@ create_state_file() {
         short_id="$DEFAULT_SHORT_ID"
         tuic_pass="$DEFAULT_TUIC_PASS"
         ss2022_pass="$DEFAULT_SS2022_PASS"
+        snell_psk="$DEFAULT_SNELL_PSK"
         ;;
       *)
         die "输入错误，只能输入 1 或 2。"
@@ -2395,6 +2420,7 @@ create_state_file() {
     --arg short_id "$short_id" \
     --arg tuic_pass "$tuic_pass" \
     --arg ss2022_pass "$ss2022_pass" \
+    --arg snell_psk "$snell_psk" \
     --arg reality_sni "$reality_sni" \
     --arg tuic_sni "$tuic_sni" \
     --arg server_ip "$server_ip" \
@@ -2409,6 +2435,7 @@ create_state_file() {
       short_id: $short_id,
       tuic_pass: $tuic_pass,
       ss2022_pass: $ss2022_pass,
+      snell_psk: $snell_psk,
       reality_sni: $reality_sni,
       tuic_sni: $tuic_sni,
       server_ip: $server_ip,
@@ -2835,12 +2862,41 @@ ask_ss2022_pass() {
   done
 }
 
+valid_snell_psk() {
+  local p="${1:-}" byte_len
+  # sing-box / snell-server v6 要求 PSK 长度为 12..255 字节；禁止空白与控制字符
+  byte_len="$(printf '%s' "$p" | LC_ALL=C wc -c | tr -d '[:space:]')"
+  [ "$byte_len" -ge 12 ] && [ "$byte_len" -le 255 ] || return 1
+  case "$p" in
+    *[[:space:]]*|*[[:cntrl:]]*) return 1 ;;
+  esac
+  return 0
+}
+
+ask_snell_psk() {
+  local current="${1:-}" p=""
+  while true; do
+    read_line "输入 Snell v${SNELL_VERSION} PSK（12-255 字节，留空自动随机生成）${current:+ [当前 ${current}]}: " p
+    p="$(trim "$p")"
+    if [ -z "$p" ]; then
+      openssl rand -hex 16
+      return 0
+    fi
+    if valid_snell_psk "$p"; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    warn "PSK 格式无效：Snell v${SNELL_VERSION} PSK 须为 12-255 字节且不能包含空白或控制字符。"
+  done
+}
+
 prepare_add_node() {
   local type="$1"
   local port="$2"
   local outbound_type="${3:-direct}"
   local landing_id="${4:-}"
   local backup_landing_id="${5:-}"
+  local node_psk="${6:-}"
   local protocol tag name
 
   case "$type" in
@@ -2850,6 +2906,14 @@ prepare_add_node() {
   esac
 
   check_port_available "$port" "$protocol" || return $?
+
+  if [[ "$type" == snell* ]]; then
+    if [ -z "$node_psk" ]; then
+      node_psk="$(openssl rand -hex 16)"
+    elif ! valid_snell_psk "$node_psk"; then
+      die "Snell v${SNELL_VERSION} PSK 格式无效（须为 12-255 字节且不含空白或控制字符）。"
+    fi
+  fi
 
   tag="${type}-${port}"
   name="$(make_node_name "$type" "$port" "$outbound_type" "$landing_id")"
@@ -2863,6 +2927,7 @@ prepare_add_node() {
     --argjson port "$port" \
     --arg landing_id "$landing_id" \
     --arg backup_landing_id "$backup_landing_id" \
+    --arg node_psk "$node_psk" \
     '.nodes += [
        ({
          "type": $type,
@@ -2871,7 +2936,8 @@ prepare_add_node() {
          "tag": $tag,
          "name": $name,
          "port": $port
-       } + (if $landing_id != "" then {"landing_id": $landing_id} else {} end)
+       } + (if ($type | startswith("snell")) then {"psk": $node_psk} else {} end)
+         + (if $landing_id != "" then {"landing_id": $landing_id} else {} end)
          + (if $backup_landing_id != "" then {"backup_landing_id": $backup_landing_id} else {} end))
      ]'
 
@@ -2882,17 +2948,19 @@ add_node_wizard() {
   need_state
   step "添加节点"
 
-  local choice port outbound_choice type_base landing_id="" backup_landing_id=""
+  local choice port outbound_choice type_base landing_id="" backup_landing_id="" node_psk=""
 
   echo "1) 添加 VLESS 节点 (TCP)"
   echo "2) 添加 TUIC v5 节点 (UDP)"
   echo "3) 添加 Shadowsocks 2022 节点 (TCP+UDP，单用户 myself)"
+  echo "4) 添加 Snell v${SNELL_VERSION} 节点 (TCP，单用户 myself)"
   echo "0) 返回"
   read_line "请选择: " choice
   case "$choice" in
     1) type_base="vless" ;;
     2) type_base="tuic" ;;
     3) type_base="ss2022" ;;
+    4) type_base="snell" ;;
     0) return "$CANCEL_RC" ;;
     *) warn "输入错误。"; return 1 ;;
   esac
@@ -2921,12 +2989,16 @@ add_node_wizard() {
     vless)  port="$(ask_node_port "请输入 VLESS TCP 端口" "$VLESS_DIRECT_PORT")" ;;
     tuic)   port="$(ask_node_port "请输入 TUIC UDP 端口" "$TUIC_DIRECT_PORT")" ;;
     ss2022) port="$(ask_node_port "请输入 SS-2022 TCP+UDP 端口" "$SS2022_DIRECT_PORT")" ;;
+    snell)
+      port="$(ask_node_port "请输入 Snell v${SNELL_VERSION} TCP 端口" "$SNELL_DIRECT_PORT")"
+      node_psk="$(ask_snell_psk)"
+      ;;
   esac
 
   if [ -n "$landing_id" ]; then
-    prepare_add_node "${type_base}-relay" "$port" "landing" "$landing_id" "$backup_landing_id"
+    prepare_add_node "${type_base}-relay" "$port" "landing" "$landing_id" "$backup_landing_id" "$node_psk"
   else
-    prepare_add_node "${type_base}-direct" "$port" "direct"
+    prepare_add_node "${type_base}-direct" "$port" "direct" "" "" "$node_psk"
   fi
 
   apply_state
@@ -3000,8 +3072,8 @@ modify_node_wizard() {
   need_state
 
   local count index real_idx old_port new_port old_tag new_tag type protocol name
-  local outbound_type landing_id backup_landing_id landing_display block_cn mod_choice
-  local current_sni new_sni current_ss_pass new_ss_pass cn_choice new_block_cn out_target new_type new_name
+  local outbound_type landing_id backup_landing_id landing_display block_cn node_psk mod_choice
+  local current_sni new_sni current_ss_pass new_ss_pass new_snell_psk cn_choice new_block_cn out_target new_type new_name
 
   count="$(jq '.nodes | length' "$STATE_FILE")"
   if [ "$count" -eq 0 ]; then
@@ -3024,7 +3096,7 @@ modify_node_wizard() {
 
   real_idx=$((10#$index - 1))
   # 一次 jq 取出该节点全部字段（\x1f 分隔，空字段不会被吞掉）
-  IFS=$'\x1f' read -r type protocol name old_port old_tag outbound_type landing_id backup_landing_id landing_display block_cn < <(
+  IFS=$'\x1f' read -r type protocol name old_port old_tag outbound_type landing_id backup_landing_id landing_display block_cn node_psk < <(
     jq -r --argjson i "$real_idx" '
       . as $s | $s.nodes[$i] as $n
       | ($n.outbound_type // "direct") as $out
@@ -3035,7 +3107,8 @@ modify_node_wizard() {
           (if $out == "landing"
            then ((first($s.landings[]? | select(.id == ($n.landing_id // ""))) | .display) // "(落地已丢失)")
            else "-" end),
-          (($n.block_cn // false) | tostring) ]
+          (($n.block_cn // false) | tostring),
+          ($n.psk // $s.snell_psk // "") ]
       | join("\u001f")' "$STATE_FILE"
   )
 
@@ -3048,6 +3121,9 @@ modify_node_wizard() {
   if [[ "$type" == ss2022* ]]; then
     echo "加密: ${SS2022_METHOD}"
     echo "禁CN: $([ "$block_cn" = "true" ] && echo "已开启（路由层拒绝 CN 源 IP 连接）" || echo "已关闭")"
+  elif [[ "$type" == snell* ]]; then
+    echo "版本: Snell v${SNELL_VERSION} (mode: ${SNELL_MODE})"
+    echo "PSK:  ${node_psk}"
   fi
   echo "出口: $([ "$outbound_type" = "landing" ] && echo "落地中转 (${landing_display})" || echo "直出")"
   echo "备用: $(jq -r --argjson i "$real_idx" '. as $s | .nodes[$i].backup_landing_id as $id | if $id==null then "未启用" else ([.landings[]|select(.id==$id)|.display][0]//"落地已丢失") end' "$STATE_FILE")"
@@ -3066,6 +3142,8 @@ modify_node_wizard() {
   echo "1) 修改端口"
   if [[ "$type" == ss2022* ]]; then
     echo "2) 修改 SS-2022 密钥 (所有 SS-2022 节点共用)"
+  elif [[ "$type" == snell* ]]; then
+    echo "2) 修改 Snell v${SNELL_VERSION} PSK (仅影响当前节点)"
   else
     echo "2) 修改入站 SNI (同协议所有节点共用)"
   fi
@@ -3102,6 +3180,14 @@ modify_node_wizard() {
           return "$CANCEL_RC"
         fi
         state_build --arg p "$new_ss_pass" '.ss2022_pass = $p'
+      elif [[ "$type" == snell* ]]; then
+        info "该 PSK 仅作用于当前 Snell v${SNELL_VERSION} 节点（单用户 myself），修改后客户端需同步更新 PSK。"
+        new_snell_psk="$(ask_snell_psk "$node_psk")"
+        if [ "$new_snell_psk" = "$node_psk" ]; then
+          info "Snell v${SNELL_VERSION} PSK 未改变。"
+          return "$CANCEL_RC"
+        fi
+        state_build --argjson i "$real_idx" --arg p "$new_snell_psk" '.nodes[$i].psk = $p'
       else
         if [[ "$type" == tuic* ]]; then
           current_sni="$(state_get '.tuic_sni')"
@@ -3136,6 +3222,7 @@ modify_node_wizard() {
         case "$type" in
           tuic*)   new_type="tuic-direct" ;;
           ss2022*) new_type="ss2022-direct" ;;
+          snell*)  new_type="snell-direct" ;;
           *)       new_type="vless-direct" ;;
         esac
         new_tag="${new_type}-${old_port}"
@@ -3154,6 +3241,7 @@ modify_node_wizard() {
         case "$type" in
           tuic*)   new_type="tuic-relay" ;;
           ss2022*) new_type="ss2022-relay" ;;
+          snell*)  new_type="snell-relay" ;;
           *)       new_type="vless-relay" ;;
         esac
         new_tag="${new_type}-${old_port}"
@@ -3992,7 +4080,7 @@ refresh_ip_if_changed() {
 
 # 命令行指定的一个直出节点：值为 0 跳过；沿用旧状态时同类型同端口已存在则跳过（幂等）
 add_cli_node() {
-  local type="$1" val="$2" port
+  local type="$1" val="$2" port node_psk=""
 
   [ -n "$val" ] || return 0
 
@@ -4008,15 +4096,26 @@ add_cli_node() {
     return 0
   fi
 
+  if [[ "$type" == snell* ]]; then
+    if [ "${CLI_YES:-}" = "1" ]; then
+      node_psk="$DEFAULT_SNELL_PSK"
+    elif ! jq -e '[.nodes[]? | select(.type | startswith("snell"))] | length > 0' "$STATE_FILE" >/dev/null 2>&1; then
+      node_psk="$(state_get '.snell_psk // ""')"
+      [ -n "$node_psk" ] || node_psk="$(openssl rand -hex 16)"
+    else
+      node_psk="$(openssl rand -hex 16)"
+    fi
+  fi
+
   info "命令行指定 ${type%%-*} 端口: ${port}"
-  prepare_add_node "$type" "$port" "direct" || die "已取消。"
+  prepare_add_node "$type" "$port" "direct" "" "" "$node_psk" || die "已取消。"
   commit_state_plain
 }
 
-# 安装时创建的节点只来自命令行 vless= / tuic= / ss2022=；没有指定就不创建任何节点，也不提问
+# 安装时创建的节点只来自命令行 vless= / tuic= / ss2022= / snell=；没有指定就不创建任何节点，也不提问
 choose_initial_nodes() {
-  if [ -z "$CLI_VLESS" ] && [ -z "$CLI_TUIC" ] && [ -z "$CLI_SS2022" ]; then
-    info "未指定 vless= / tuic= / ss2022=，本次不创建任何节点。安装完成后输入 ysq 打开面板添加。"
+  if [ -z "$CLI_VLESS" ] && [ -z "$CLI_TUIC" ] && [ -z "$CLI_SS2022" ] && [ -z "$CLI_SNELL" ]; then
+    info "未指定 vless= / tuic= / ss2022= / snell=，本次不创建任何节点。安装完成后输入 ysq 打开面板添加。"
     return 0
   fi
 
@@ -4024,6 +4123,7 @@ choose_initial_nodes() {
   add_cli_node "vless-direct" "$CLI_VLESS"
   add_cli_node "tuic-direct" "$CLI_TUIC"
   add_cli_node "ss2022-direct" "$CLI_SS2022"
+  add_cli_node "snell-direct" "$CLI_SNELL"
 }
 
 # -------------------------
@@ -4062,16 +4162,16 @@ render_config() {
 
   state_write_guard || return $?
   [ -f "$STATE_FILE" ] || { err "未找到状态文件：$STATE_FILE"; return 1; }
-  # 若旧 TCP 节点（VLESS / SS-2022）正好使用了 API 预留的 TCP 端口，应先调整该节点，而非生成必然抢占端口的配置。
+  # 若旧 TCP 节点（VLESS / SS-2022 / Snell v6）正好使用了 API 预留的 TCP 端口，应先调整该节点，而非生成必然抢占端口的配置。
   if jq -e --argjson p "$V2RAY_API_PORT" \
-      '.nodes[]? | select((.type | startswith("vless")) or (.type | startswith("ss2022"))) | select((.port|tonumber) == $p)' \
+      '.nodes[]? | select((.type | startswith("vless")) or (.type | startswith("ss2022")) or (.type | startswith("snell"))) | select((.port|tonumber) == $p)' \
       "$STATE_FILE" >/dev/null 2>&1; then
-    err "TCP 节点（VLESS / SS-2022）使用了 TCP ${V2RAY_API_PORT}，与 V2Ray API 冲突。请先将该节点改到其他端口。"
+    err "TCP 节点（VLESS / SS-2022 / Snell v6）使用了 TCP ${V2RAY_API_PORT}，与 V2Ray API 冲突。请先将该节点改到其他端口。"
     return 1
   fi
   if failover_configured && jq -e --argjson p "$FAILOVER_API_PORT" \
-      '.nodes[]? | select((.type | startswith("vless")) or (.type | startswith("ss2022"))) | select((.port|tonumber)==$p)' "$STATE_FILE" >/dev/null; then
-    err "TCP 节点（VLESS / SS-2022）占用主备切换 API 端口 ${FAILOVER_API_PORT}，请先修改该节点端口。"
+      '.nodes[]? | select((.type | startswith("vless")) or (.type | startswith("ss2022")) or (.type | startswith("snell"))) | select((.port|tonumber)==$p)' "$STATE_FILE" >/dev/null; then
+    err "TCP 节点（VLESS / SS-2022 / Snell v6）占用主备切换 API 端口 ${FAILOVER_API_PORT}，请先修改该节点端口。"
     return 1
   fi
   info "生成 sing-box 配置..."
@@ -4083,7 +4183,7 @@ render_config() {
 
   tmp="$(mktemp "${CONFIG_FILE}.tmp.${WORK_TAG}.XXXXXX")" || { err "无法创建临时配置文件。"; return 1; }
 
-  if ! jq --arg api_listen "127.0.0.1:${V2RAY_API_PORT}" --arg cert_file "$CERT_FILE" --arg key_file "$KEY_FILE" --arg cache_file "${CORE_DATA_DIR}/route-rule-cache.db" --arg failover_listen "127.0.0.1:${FAILOVER_API_PORT}" --arg ss2022_method "$SS2022_METHOD" --arg geoip_cn_url "$SS2022_GEOIP_CN_URL" '
+  if ! jq --arg api_listen "127.0.0.1:${V2RAY_API_PORT}" --arg cert_file "$CERT_FILE" --arg key_file "$KEY_FILE" --arg cache_file "${CORE_DATA_DIR}/route-rule-cache.db" --arg failover_listen "127.0.0.1:${FAILOVER_API_PORT}" --arg ss2022_method "$SS2022_METHOD" --arg geoip_cn_url "$SS2022_GEOIP_CN_URL" --argjson snell_version "$SNELL_VERSION" --arg snell_mode "$SNELL_MODE" '
     (.users |= map(select(.enabled != false))) as $s |
 
     def landing_id($id):
@@ -4157,6 +4257,19 @@ render_config() {
       "password": $s.ss2022_pass
     } end;
 
+    def snell_in($n):
+    (($n.psk // $s.snell_psk) // "") as $psk |
+    if ($psk | length) == 0 then error("缺少 Snell v6 PSK: " + $n.tag) else
+    {
+      "type": "snell",
+      "tag": $n.tag,
+      "listen": "::",
+      "listen_port": ($n.port | tonumber),
+      "version": $snell_version,
+      "psk": $psk,
+      "mode": $snell_mode
+    } end;
+
     def landing_out($l):
     if ($l.type // "vless") == "tuic" then
       if (($l.uuid // "")|length)==0 or (($l.password // "")|length)==0 then error("TUIC 落地缺少 UUID 或密码") else
@@ -4221,6 +4334,8 @@ render_config() {
         $s.nodes[]? |
         if (.type | startswith("ss2022")) then
           ss2022_in(.)
+        elif (.type | startswith("snell")) then
+          snell_in(.)
         elif (($s.users | length) > 0) and (.type | startswith("vless")) then
           vless_in(.)
         elif (($s.users | length) > 0) and (.type | startswith("tuic")) then
@@ -4302,15 +4417,15 @@ render_config() {
 render_info() {
   # 可选参数：用户名、输出路径。未指定时仍导出所有用户的完整节点文件。
   local selected_user="${1:-}" out_file="${2:-$INFO_FILE}" user_label="默认用户"
-  local has_ss2022=0 user_in_state=0
+  local has_local_only=0 user_in_state=0
   if [ "$out_file" = "$INFO_FILE" ]; then state_write_guard || return $?; fi
   [ -f "$STATE_FILE" ] || return 1
-  jq -e '[.nodes[]? | select(.type | startswith("ss2022"))] | length > 0' "$STATE_FILE" >/dev/null 2>&1 && has_ss2022=1
+  jq -e '[.nodes[]? | select((.type | startswith("ss2022")) or (.type | startswith("snell")))] | length > 0' "$STATE_FILE" >/dev/null 2>&1 && has_local_only=1
   if [ -n "$selected_user" ]; then
     if jq -e --arg name "$selected_user" \
       '[.users[]? | select(.enabled != false and .name == $name)] | length == 1' "$STATE_FILE" >/dev/null 2>&1; then
       user_in_state=1
-    elif [ "$selected_user" = "myself" ] && [ "$has_ss2022" -eq 1 ]; then
+    elif [ "$selected_user" = "myself" ] && [ "$has_local_only" -eq 1 ]; then
       user_in_state=0
     else
       err "所选用户不存在或已停用：${selected_user}"
@@ -4319,7 +4434,7 @@ render_info() {
   fi
 
   local server_ip reality_sni tuic_sni public_key private_key short_id ss2022_pass ip_version server_ip_display
-  local type tag name port protocol outbound_type landing_disp landing_port block_cn user uuid tuic_pass encoded_name encoded_ss_pass link
+  local type tag name port protocol outbound_type landing_disp landing_port block_cn user uuid tuic_pass encoded_name encoded_secret raw_secret link
   local default_name default_uuid default_tuic_pass out_dir tmp
 
   state_read '.server_ip, .reality_sni, .tuic_sni, .public_key, .private_key, .short_id, (.ss2022_pass // ""), (.ip_version // "ipv4"), ([.users[] | select(.enabled != false)][0].name // ""), ([.users[] | select(.enabled != false)][0].uuid // ""), ([.users[] | select(.enabled != false)][0].tuic_pass // "")' \
@@ -4336,7 +4451,7 @@ render_info() {
       default_tuic_pass=""
     fi
     user_label="用户"
-  elif [ -z "$default_name" ] && [ "$has_ss2022" -eq 1 ]; then
+  elif [ -z "$default_name" ] && [ "$has_local_only" -eq 1 ]; then
     default_name="myself"
   fi
   if is_ipv6 "$server_ip"; then
@@ -4386,14 +4501,16 @@ INFO
     return 0
   fi
 
-  while IFS=$'\x1f' read -r type tag name port protocol outbound_type landing_disp landing_port block_cn user uuid tuic_pass encoded_name encoded_ss_pass; do
+  while IFS=$'\x1f' read -r type tag name port protocol outbound_type landing_disp landing_port block_cn user uuid tuic_pass encoded_name encoded_secret raw_secret; do
     [ -n "$type" ] || continue
     if [[ "$type" == vless* ]]; then
       link="vless://${uuid}@${server_ip_display}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${reality_sni}&fp=chrome&pbk=${public_key}&sid=${short_id}&type=tcp&headerType=none#${encoded_name}"
     elif [[ "$type" == tuic* ]]; then
       link="tuic://${uuid}:${tuic_pass}@${server_ip_display}:${port}?congestion_control=bbr&alpn=h3&sni=${tuic_sni}&allow_insecure=1#${encoded_name}"
     elif [[ "$type" == ss2022* ]]; then
-      link="ss://${SS2022_METHOD}:${encoded_ss_pass}@${server_ip_display}:${port}#${encoded_name}"
+      link="ss://${SS2022_METHOD}:${encoded_secret}@${server_ip_display}:${port}#${encoded_name}"
+    elif [[ "$type" == snell* ]]; then
+      link="snell://${encoded_secret}@${server_ip_display}:${port}?version=${SNELL_VERSION}&reuse=true&mode=${SNELL_MODE}#${encoded_name}"
     else
       continue
     fi
@@ -4408,8 +4525,11 @@ INFO
       fi
       if [[ "$type" == ss2022* ]]; then
         echo "加密方式: ${SS2022_METHOD}"
-        echo "SS-2022 密钥: ${ss2022_pass}"
+        echo "SS-2022 密钥: ${raw_secret}"
         echo "禁CN方向: $([ "$block_cn" = "true" ] && echo "已开启（拒绝 CN 源 IP）" || echo "已关闭")"
+      elif [[ "$type" == snell* ]]; then
+        echo "Snell 版本: v${SNELL_VERSION} (mode: ${SNELL_MODE})"
+        echo "Snell PSK: ${raw_secret}"
       else
         echo "UUID: ${uuid}"
         if [[ "$type" == tuic* ]]; then echo "TUIC Password: ${tuic_pass}"; fi
@@ -4426,7 +4546,17 @@ INFO
         [ $n.type, $n.tag, $n.name, ($n.port | tostring), ($n.protocol // "tcp+udp"),
           ($n.outbound_type // "direct"), ($l.display // "-"), (($l.port // "-") | tostring),
           (($n.block_cn // false) | tostring),
-          "myself", "-", "-", (($n.name + "-myself") | @uri), ($s.ss2022_pass | @uri) ] | join("\u001f")
+          "myself", "-", "-", (($n.name + "-myself") | @uri), ($s.ss2022_pass | @uri), $s.ss2022_pass ] | join("\u001f")
+      else
+        empty
+      end
+    elif ($n.type | startswith("snell")) then
+      (($n.psk // $s.snell_psk) // "") as $psk |
+      if ($selected == "" or $selected == "myself") and ($psk != "") then
+        [ $n.type, $n.tag, $n.name, ($n.port | tostring), ($n.protocol // "tcp"),
+          ($n.outbound_type // "direct"), ($l.display // "-"), (($l.port // "-") | tostring),
+          "false",
+          "myself", "-", "-", (($n.name + "-myself") | @uri), ($psk | @uri), $psk ] | join("\u001f")
       else
         empty
       end
@@ -4435,7 +4565,7 @@ INFO
       [ $n.type, $n.tag, $n.name, ($n.port | tostring), ($n.protocol // "tcp"),
         ($n.outbound_type // "direct"), ($l.display // "-"), (($l.port // "-") | tostring),
         "false",
-        $u.name, $u.uuid, $u.tuic_pass, (($n.name + "-" + $u.name) | @uri), "-" ] | join("\u001f")
+        $u.name, $u.uuid, $u.tuic_pass, (($n.name + "-" + $u.name) | @uri), "-", "-" ] | join("\u001f")
     end
   ' "$STATE_FILE")
 
@@ -4446,22 +4576,22 @@ INFO
 render_yaml() {
   # 可选参数：用户名、输出路径。用于按用户查看，不改变磁盘上的全量 Clash 文件。
   local selected_user="${1:-}" out_file="${2:-$YAML_FILE}"
-  local has_ss2022=0
+  local has_local_only=0
   if [ "$out_file" = "$YAML_FILE" ]; then state_write_guard || return $?; fi
   [ -f "$STATE_FILE" ] || return 1
-  jq -e '[.nodes[]? | select(.type | startswith("ss2022"))] | length > 0' "$STATE_FILE" >/dev/null 2>&1 && has_ss2022=1
+  jq -e '[.nodes[]? | select((.type | startswith("ss2022")) or (.type | startswith("snell")))] | length > 0' "$STATE_FILE" >/dev/null 2>&1 && has_local_only=1
   if [ -n "$selected_user" ] && ! jq -e --arg name "$selected_user" \
     '[.users[]? | select(.enabled != false and .name == $name)] | length == 1' "$STATE_FILE" >/dev/null 2>&1; then
-    if [ "$selected_user" != "myself" ] || [ "$has_ss2022" -ne 1 ]; then
+    if [ "$selected_user" != "myself" ] || [ "$has_local_only" -ne 1 ]; then
       err "所选用户不存在或已停用：${selected_user}"
       return 1
     fi
   fi
 
   local public_key short_id reality_sni tuic_sni server_ip ss2022_pass
-  local type name port user uuid tuic_pass proxy_name out_dir tmp
+  local type name port user uuid tuic_pass proxy_name node_psk out_dir tmp
   local -a names=()
-  local q_server q_uuid q_pass q_rsni q_tsni q_pbk q_sid q_ss_method q_ss_pass
+  local q_server q_uuid q_pass q_rsni q_tsni q_pbk q_sid q_ss_method q_ss_pass q_snell_psk
 
   state_read '.public_key, .short_id, .reality_sni, .tuic_sni, .server_ip, (.ss2022_pass // "")' \
     public_key short_id reality_sni tuic_sni server_ip ss2022_pass
@@ -4500,9 +4630,9 @@ dns:
 proxies:
 YAML
 
-  # 每个用户都有自己的 UUID / TUIC Password；SS-2022 仅面向本地 myself 单用户。
+  # 每个用户都有自己的 UUID / TUIC Password；SS-2022 / Snell v6 仅面向本地 myself 单用户。
   # 第一个用户的节点名保持原样，兼容已有的 Clash 代理组引用。
-  while IFS=$'\x1f' read -r type name port user uuid tuic_pass proxy_name; do
+  while IFS=$'\x1f' read -r type name port user uuid tuic_pass proxy_name node_psk; do
     [ -n "$type" ] || continue
     names+=("$proxy_name")
     q_uuid="$(yaml_quote "$uuid")"
@@ -4555,20 +4685,42 @@ YAML
     udp: true
 YAML
       } >> "$tmp"
+    elif [[ "$type" == snell* ]]; then
+      q_snell_psk="$(yaml_quote "$node_psk")"
+      {
+        printf '  - name: %s\n' "$(yaml_quote "$proxy_name")"
+        cat <<YAML
+    type: snell
+    server: ${q_server}
+    port: ${port}
+    psk: ${q_snell_psk}
+    version: ${SNELL_VERSION}
+    mode: ${SNELL_MODE}
+    udp: true
+    reuse: true
+YAML
+      } >> "$tmp"
     fi
   done < <(jq -r --arg selected "$selected_user" '
     . as $s |
     $s.nodes[]? as $n |
     if ($n.type | startswith("ss2022")) then
       if ($selected == "" or $selected == "myself") and (($s.ss2022_pass // "") != "") then
-        [$n.type, $n.name, ($n.port | tostring), "myself", "-", "-", $n.name] | join("\u001f")
+        [$n.type, $n.name, ($n.port | tostring), "myself", "-", "-", $n.name, "-"] | join("\u001f")
+      else
+        empty
+      end
+    elif ($n.type | startswith("snell")) then
+      (($n.psk // $s.snell_psk) // "") as $psk |
+      if ($selected == "" or $selected == "myself") and ($psk != "") then
+        [$n.type, $n.name, ($n.port | tostring), "myself", "-", "-", $n.name, $psk] | join("\u001f")
       else
         empty
       end
     else
       ($s.users | map(select(.enabled != false)) | to_entries[] | select($selected == "" or .value.name == $selected)) as $u |
       [$n.type, $n.name, ($n.port | tostring), $u.value.name, $u.value.uuid, $u.value.tuic_pass,
-       (if $selected != "" or $u.key == 0 then $n.name else $n.name + "-" + $u.value.name end)] | join("\u001f")
+       (if $selected != "" or $u.key == 0 then $n.name else $n.name + "-" + $u.value.name end), "-"] | join("\u001f")
     end
   ' "$STATE_FILE")
 
@@ -4736,15 +4888,15 @@ list_nodes_table() {
 SELECTED_EXPORT_USER=""
 select_export_user() {
   need_state
-  local count pick u i has_ss2022=0
+  local count pick u i has_local_only=0
   local -a export_users=()
   SELECTED_EXPORT_USER=""
-  jq -e '[.nodes[]? | select(.type | startswith("ss2022"))] | length > 0' "$STATE_FILE" >/dev/null 2>&1 && has_ss2022=1
+  jq -e '[.nodes[]? | select((.type | startswith("ss2022")) or (.type | startswith("snell")))] | length > 0' "$STATE_FILE" >/dev/null 2>&1 && has_local_only=1
   while IFS= read -r u; do
     [ -n "$u" ] && export_users+=("$u")
-  done < <(jq -r --argjson has_ss "$has_ss2022" '
+  done < <(jq -r --argjson has_local "$has_local_only" '
     ([.users[]? | select(.enabled != false) | .name]) as $us |
-    (if $has_ss == 1 and (($us | index("myself")) == null) then ["myself"] + $us else $us end)[]
+    (if $has_local == 1 and (($us | index("myself")) == null) then ["myself"] + $us else $us end)[]
   ' "$STATE_FILE")
   count="${#export_users[@]}"
   if [ "$count" -eq 0 ]; then
@@ -4983,7 +5135,7 @@ uninstall_all() {
       do_uninstall 1
       ok "已删除 sing-box，节点数据已保留：${STATE_FILE}"
       info "该文件含 UUID / Reality 私钥，请妥善保管（权限 600）。"
-      info "重新安装：bash ${INSTALLER_FILE} [vless=端口 tuic=端口 ss2022=端口 -y]，会自动沿用该文件，不会覆盖。"
+      info "重新安装：bash ${INSTALLER_FILE} [vless=端口 tuic=端口 ss2022=端口 snell=端口 -y]，会自动沿用该文件，不会覆盖。"
       ;;
     0) return "$CANCEL_RC" ;;
     *) warn "输入错误。"; return 1 ;;
@@ -5217,18 +5369,19 @@ panel_menu() {
 # 命令行端口参数在安装任何东西之前就校验，避免装到一半才发现端口非法
 validate_cli_ports() {
   local name val
-  for name in vless tuic ss2022; do
+  for name in vless tuic ss2022 snell; do
     case "$name" in
       vless)  val="$CLI_VLESS" ;;
       tuic)   val="$CLI_TUIC" ;;
       ss2022) val="$CLI_SS2022" ;;
+      snell)  val="$CLI_SNELL" ;;
     esac
     [ -n "$val" ] || continue
     [ "$val" = "0" ] && continue
     if ! valid_node_port "$val"; then
       die "参数 ${name}=${val} 无效：节点端口必须在 ${MIN_NODE_PORT}-65535 之间（0 表示不创建）。"
     fi
-    if [ "$name" = "vless" ] || [ "$name" = "ss2022" ]; then
+    if [ "$name" = "vless" ] || [ "$name" = "ss2022" ] || [ "$name" = "snell" ]; then
       if [ "$((10#$val))" -eq "$V2RAY_API_PORT" ]; then
         die "TCP ${V2RAY_API_PORT} 已留给 V2Ray API，请使用其他 ${name^^} 端口。"
       fi
@@ -5245,6 +5398,16 @@ validate_cli_ports() {
     fi
     if [ -n "$CLI_TUIC" ] && [ "$CLI_TUIC" != "0" ] && [ "$((10#$CLI_TUIC))" -eq "$ss_p" ]; then
       die "参数冲突：ss2022=${ss_p} 同时占用 TCP+UDP，不能与 tuic=${ss_p} 复用同一端口。"
+    fi
+    if [ -n "$CLI_SNELL" ] && [ "$CLI_SNELL" != "0" ] && [ "$((10#$CLI_SNELL))" -eq "$ss_p" ]; then
+      die "参数冲突：ss2022=${ss_p} 同时占用 TCP+UDP，不能与 snell=${ss_p} 复用同一端口。"
+    fi
+  fi
+
+  if [ -n "$CLI_SNELL" ] && [ "$CLI_SNELL" != "0" ]; then
+    local snell_p=$((10#$CLI_SNELL))
+    if [ -n "$CLI_VLESS" ] && [ "$CLI_VLESS" != "0" ] && [ "$((10#$CLI_VLESS))" -eq "$snell_p" ]; then
+      die "参数冲突：snell=${snell_p} 与 vless=${snell_p} 均占用 TCP，不能复用同一端口。"
     fi
   fi
 }
@@ -5938,7 +6101,7 @@ agent_inventory_action() {
   is_singbox_running && running=true
   jq -c --argjson running "$running" '{
     users:[.users[]? | select(.enabled != false) | {name,uuid,tuic_pass}],
-    inbounds:[. as $s | .nodes[]? | select((.type | startswith("ss2022")) | not) | {name,tag,type,port,
+    inbounds:[. as $s | .nodes[]? | select(((.type | startswith("ss2022")) or (.type | startswith("snell"))) | not) | {name,tag,type,port,
       server:$s.server_ip, sni:(if (.type | startswith("tuic")) then $s.tuic_sni else $s.reality_sni end),
       public_key:(if (.type | startswith("tuic")) then "" else $s.public_key end),
       short_id:(if (.type | startswith("tuic")) then "" else $s.short_id end),
